@@ -28,7 +28,7 @@ import (
 	"github.com/oarkflow/previewer/pkg/acl"
 	"github.com/oarkflow/previewer/pkg/vfs"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 // LogCallback is called when a security incident occurs
@@ -79,17 +79,17 @@ func logSecurityIncident(incidentType, severity, message string, details map[str
 
 // FolderItem represents a file or folder in the folder structure
 type FolderItem struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Type        string            `json:"type"` // "file" or "folder"
-	Size        int64             `json:"size"`
-	Extension   string            `json:"extension,omitempty"`
-	LastMod     int64             `json:"lastModified,omitempty"` // Unix milliseconds
-	Path        string            `json:"path"`
-	Children    []*FolderItem     `json:"children,omitempty"`
-	MimeType    string            `json:"mimeType,omitempty"`
-	IsSecure    bool              `json:"isSecure,omitempty"`
-	Permissions *acl.ItemPermissions  `json:"permissions,omitempty"`
+	ID          string               `json:"id"`
+	Name        string               `json:"name"`
+	Type        string               `json:"type"` // "file" or "folder"
+	Size        int64                `json:"size"`
+	Extension   string               `json:"extension,omitempty"`
+	LastMod     int64                `json:"lastModified,omitempty"` // Unix milliseconds
+	Path        string               `json:"path"`
+	Children    []*FolderItem        `json:"children,omitempty"`
+	MimeType    string               `json:"mimeType,omitempty"`
+	IsSecure    bool                 `json:"isSecure,omitempty"`
+	Permissions *acl.ItemPermissions `json:"permissions,omitempty"`
 }
 
 // FolderMeta represents metadata about the folder
@@ -103,7 +103,6 @@ type FolderMeta struct {
 	LastMod      int64         `json:"lastModified,omitempty"`
 	IsSecure     bool          `json:"isSecure"`
 }
-
 
 // Security configuration structures (same shape as previous implementation)
 type securityConfig struct {
@@ -133,13 +132,13 @@ type previewServer struct {
 	securityConfig securityConfig
 	indexHTML      []byte
 	cspNonce       string
-	upgrader       websocket.Upgrader
 	closeCh        chan struct{}
-	httpServer     *http.Server
-	folderPath     string // For folder preview mode
-	folderMeta     *FolderMeta // For folder preview mode
+	folderPath     string                 // For folder preview mode
+	folderMeta     *FolderMeta            // For folder preview mode
 	vfs            *vfs.VirtualFileSystem // Secure in-memory filesystem sandbox
-	wsConnections  int // Track active WebSocket connections
+	wsMu           sync.Mutex
+	wsConnections  int
+	closeOnce      sync.Once
 }
 
 func PreviewFile(filePath string) error {
@@ -186,7 +185,6 @@ func Preview(r io.Reader) error {
 	mux.Handle("/", srv.spaHandler())
 
 	httpServer := &http.Server{Handler: withLogging(mux)}
-	srv.httpServer = httpServer
 
 	go func() {
 		log.Printf("serving preview on http://localhost:%d (file: %s)", port, srv.fileName)
@@ -295,15 +293,7 @@ func newPreviewServerFromBytes(name string, fileData []byte) (*previewServer, er
 		securityConfig: secConfig,
 		indexHTML:      modifiedIndex,
 		cspNonce:       nonce,
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  1024,
-			WriteBufferSize: 1024,
-			CheckOrigin: func(r *http.Request) bool {
-				host := strings.ToLower(r.Host)
-				return strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.0.0.1")
-			},
-		},
-		closeCh: make(chan struct{}),
+		closeCh:        make(chan struct{}),
 	}, nil
 }
 
@@ -321,7 +311,7 @@ func (s *previewServer) spaHandler() http.Handler {
 			return
 		}
 
-		if r.URL.Path == "/" {			// Check if this is a file+folder request
+		if r.URL.Path == "/" { // Check if this is a file+folder request
 			query := r.URL.Query()
 			fileParam := query.Get("file")
 			folderParam := query.Get("folder")
@@ -370,36 +360,39 @@ func (s *previewServer) spaHandler() http.Handler {
 }
 
 func (s *previewServer) handleWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if !isLocalHost(r.Host) {
+		http.Error(w, "websocket origin is not allowed", http.StatusForbidden)
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		log.Printf("ws upgrade: %v", err)
 		return
 	}
+	conn.SetReadLimit(1024)
 
-	// Increment connection counter
-	s.wsConnections++
-	log.Printf("WebSocket connected (total connections: %d)", s.wsConnections)
+	log.Printf("WebSocket connected (total connections: %d)", s.addWSConnection())
 
 	defer func() {
-		conn.Close()
-		s.wsConnections--
-		log.Printf("WebSocket closed (remaining connections: %d)", s.wsConnections)
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		remaining := s.removeWSConnection()
+		log.Printf("WebSocket closed (remaining connections: %d)", remaining)
 
 		// Only shut down when ALL connections are closed
-		if s.wsConnections == 0 {
+		if remaining == 0 {
 			log.Println("All WebSocket connections closed, shutting down server")
 			s.signalClose()
 		} else {
-			log.Printf("Keeping server alive (%d connections still active)", s.wsConnections)
+			log.Printf("Keeping server alive (%d connections still active)", remaining)
 		}
 	}()
 
 	for {
-		mt, msg, err := conn.ReadMessage()
+		mt, msg, err := conn.Read(context.Background())
 		if err != nil {
 			break
 		}
-		if mt != websocket.TextMessage {
+		if mt != websocket.MessageText {
 			continue
 		}
 		m := strings.ToLower(strings.TrimSpace(string(msg)))
@@ -414,6 +407,29 @@ func (s *previewServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func isLocalHost(hostPort string) bool {
+	host := hostPort
+	if parsedHost, _, err := net.SplitHostPort(hostPort); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "localhost" || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback())
+}
+
+func (s *previewServer) addWSConnection() int {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	s.wsConnections++
+	return s.wsConnections
+}
+
+func (s *previewServer) removeWSConnection() int {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	s.wsConnections--
+	return s.wsConnections
 }
 
 func (s *previewServer) waitForClose() {
@@ -431,10 +447,7 @@ func signalNotify(ch chan os.Signal) {
 }
 
 func (s *previewServer) signalClose() {
-	select {
-	case s.closeCh <- struct{}{}:
-	default:
-	}
+	s.closeOnce.Do(func() { close(s.closeCh) })
 }
 
 func pickListener() (net.Listener, int) {
@@ -548,7 +561,6 @@ func PreviewFolderWithOptions(folderPath string, options vfs.Options) error {
 	mux.Handle("/", srv.spaHandler())
 
 	httpServer := &http.Server{Handler: withLogging(mux)}
-	srv.httpServer = httpServer
 
 	go func() {
 		log.Printf("serving folder preview on http://localhost:%d (folder: %s)", port, folderMeta.Name)
@@ -737,17 +749,10 @@ func newPreviewServerFromFolder(folderMeta *FolderMeta) (*previewServer, error) 
 		securityConfig: secConfig,
 		indexHTML:      modifiedIndex,
 		cspNonce:       nonce,
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  1024,
-			WriteBufferSize: 1024,
-			CheckOrigin: func(r *http.Request) bool {
-				host := strings.ToLower(r.Host)
-				return strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.0.0.1")
-			},
-		},
-		closeCh: make(chan struct{}),
+		closeCh:        make(chan struct{}),
 	}, nil
 }
+
 // handleFileFromFolder serves a specific file from the folder structure using VFS
 func (s *previewServer) handleFileFromFolder(w http.ResponseWriter, r *http.Request) {
 	if s.vfs == nil {
@@ -781,11 +786,11 @@ func (s *previewServer) handleFileFromFolder(w http.ResponseWriter, r *http.Requ
 
 	w.Header().Set("Content-Type", vfile.MimeType)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", vfile.Size))
-	w.Header().Set("X-File-Hash", vfile.Hash) // Integrity verification
-	w.Header().Set("X-File-HMAC", vfile.HMAC[:16]) // Partial HMAC for verification
+	w.Header().Set("X-File-Hash", vfile.Hash)                              // Integrity verification
+	w.Header().Set("X-File-HMAC", vfile.HMAC[:16])                         // Partial HMAC for verification
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate") // Security: no caching
-	w.Header().Set("Pragma", "no-cache") // HTTP/1.0 compatibility
-	w.Header().Set("Expires", "0") // Proxies
+	w.Header().Set("Pragma", "no-cache")                                   // HTTP/1.0 compatibility
+	w.Header().Set("Expires", "0")                                         // Proxies
 	w.Write(vfile.Data)
 }
 

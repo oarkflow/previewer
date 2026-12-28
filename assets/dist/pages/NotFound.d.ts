@@ -1,2 +1,2 @@
-declare const NotFound: () => import("react/jsx-runtime").JSX.Element;
+declare const NotFound: () => import("react").JSX.Element;
 export default NotFound;

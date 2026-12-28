@@ -42,7 +42,7 @@ export default defineConfig(({ mode }) => {
                     fileName: (format) => `universal-file-viewer.${format}.js`,
                 }
                 : undefined,
-            sourcemap: true,
+            sourcemap: false,
             // Keep app assets when running the lib pass
             emptyOutDir: !isLib,
             outDir: "dist",

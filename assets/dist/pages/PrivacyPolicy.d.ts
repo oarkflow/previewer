@@ -1,1 +1,1 @@
-export default function PrivacyPolicy(): import("react/jsx-runtime").JSX.Element;
+export default function PrivacyPolicy(): import("react").JSX.Element;
